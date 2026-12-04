@@ -7,6 +7,7 @@ instead of just appending them, which was the methodological issue.
 """
 
 import struct
+import time
 from typing import Tuple, Optional, Dict, Any
 from pathlib import Path
 from collections import defaultdict
@@ -26,6 +27,153 @@ PQ_ALGORITHM_OIDS = {
     "ML-DSA-87": "1.3.6.1.4.1.2.267.1.6.9",  # Dilithium-5
     "Falcon-512": "1.3.9999.3.6.4",  # Falcon-512 (draft OID, may need update when finalized)
 }
+
+# Names asn1crypto can hold in its OID maps. These are not IANA assignments.
+# Falcon-512 in particular is still a draft OID (1.3.9999.3.6.4).
+_PQ_OID_NAMES = {oid: name.lower().replace("-", "_") for name, oid in PQ_ALGORITHM_OIDS.items()}
+_PQ_OID_REGISTERED = False
+
+RPKI_SUFFIXES = {".cer", ".roa", ".mft", ".crl"}
+
+
+def elapsed_seconds(start: float) -> float:
+    """Seconds since a time.perf_counter() reading.
+
+    Verification timing used to subtract time.time() values. That clock steps
+    backwards when the host corrects itself, and the Falcon-512 walk recorded
+    a minimum of -4.575881 seconds because of it. perf_counter() is monotonic.
+    """
+    return time.perf_counter() - start
+
+
+def iter_rpki_files(root):
+    """Yield RPKI object files under root, ignoring extension case.
+
+    A lowercase-only glob (*.roa, *.cer, ...) skips the uppercase names that
+    RIPE and APNIC publish. That is why the Falcon walk saw 115,654 files
+    while the directory scan saw 118,068.
+    """
+    root = Path(root)
+    if not root.exists():
+        return
+    for path in root.rglob("*"):
+        if path.is_file() and path.suffix.lower() in RPKI_SUFFIXES and not path.name.startswith("."):
+            yield path
+
+
+def register_pq_oids():
+    """Teach asn1crypto the draft PQ OIDs this project writes.
+
+    Without this, reading subjectPublicKeyInfo['public_key'] raises
+    KeyError('1.3.9999.3.6.4') because PublicKeyInfo only knows how to parse
+    rsa/ec/ed25519/etc. The old extractor then scanned the certificate for the
+    byte 0x03, which also occurs inside the Falcon OID itself, and dropped
+    keys whose first 50 bytes looked alphanumeric.
+    """
+    global _PQ_OID_REGISTERED
+    if not ASN1_AVAILABLE or _PQ_OID_REGISTERED:
+        return
+
+    classes = (
+        keys.PublicKeyAlgorithmId,
+        algos.SignedDigestAlgorithmId,
+        algos.DigestAlgorithmId,
+    )
+    for cls in classes:
+        if getattr(cls, "_map", None) is None:
+            continue
+        if cls._reverse_map is None:
+            cls()._setup()
+        for oid, name in _PQ_OID_NAMES.items():
+            cls._map[oid] = name
+            cls._reverse_map[name] = oid
+
+    opaque = frozenset(_PQ_OID_NAMES.values())
+    original = keys.PublicKeyInfo._public_key_spec
+
+    def _public_key_spec(self, _orig=original, _opaque=opaque):
+        algorithm = self["algorithm"]["algorithm"].native
+        if algorithm in _opaque:
+            # Raw key bytes. Do not try to parse them as RSA or EC.
+            return (keys.OctetBitString, None)
+        return _orig(self)
+
+    keys.PublicKeyInfo._public_key_spec = _public_key_spec
+    if keys.PublicKeyInfo._spec_callbacks is not None:
+        keys.PublicKeyInfo._spec_callbacks["public_key"] = _public_key_spec
+    _PQ_OID_REGISTERED = True
+
+
+def _read_der_tlv(buf: bytes, offset: int):
+    """Return (tag, content_start, content_end) for one DER TLV, or None."""
+    if offset < 0 or offset >= len(buf):
+        return None
+    tag = buf[offset]
+    i = offset + 1
+    if i >= len(buf):
+        return None
+    length_byte = buf[i]
+    i += 1
+    if length_byte & 0x80:
+        nbytes = length_byte & 0x7F
+        # Indefinite length (nbytes == 0) is not used in these certificates.
+        if nbytes == 0 or nbytes > 4 or i + nbytes > len(buf):
+            return None
+        length = int.from_bytes(buf[i:i + nbytes], "big")
+        i += nbytes
+    else:
+        length = length_byte
+    content_end = i + length
+    if length < 0 or content_end > len(buf):
+        return None
+    return tag, i, content_end
+
+
+def _extract_spki_bitstring(cert_bytes: bytes) -> Optional[bytes]:
+    """Read the subjectPublicKey BIT STRING by walking TLVs.
+
+    Used when asn1crypto still cannot parse the certificate. Only the BIT
+    STRING that is the second field of SubjectPublicKeyInfo is returned.
+    There is no search for a bare 0x03 and no ASCII filter.
+    """
+    top = _read_der_tlv(cert_bytes, 0)
+    if not top or top[0] != 0x30:
+        return None
+    tbs = _read_der_tlv(cert_bytes, top[1])
+    if not tbs or tbs[0] != 0x30:
+        return None
+    cursor, tbs_end = tbs[1], tbs[2]
+    while cursor < tbs_end:
+        field = _read_der_tlv(cert_bytes, cursor)
+        if not field:
+            return None
+        tag, start, end = field
+        cursor = end
+        if tag != 0x30:
+            continue
+        alg = _read_der_tlv(cert_bytes, start)
+        if not alg or alg[0] != 0x30:
+            continue
+        bit = _read_der_tlv(cert_bytes, alg[2])
+        if not bit or bit[0] != 0x03:
+            continue
+        bstart, bend = bit[1], bit[2]
+        if bend - bstart < 2:
+            continue
+        unused = cert_bytes[bstart]
+        if unused > 7:
+            continue
+        key = cert_bytes[bstart + 1:bend]
+        if unused and key:
+            last = key[-1] & (0xFF << unused)
+            key = key[:-1] + bytes((last,))
+        if len(key) >= 32:
+            return key
+    return None
+
+
+if ASN1_AVAILABLE:
+    register_pq_oids()
 
 
 class VerificationMetrics:
@@ -1408,337 +1556,36 @@ def find_parent_certificate(ee_cert_bytes: bytes, repo_path: Path) -> Optional[b
         return None
 
 
-def extract_public_key_from_certificate(cert_bytes: bytes, expected_size: int) -> Optional[bytes]:
+def extract_public_key_from_certificate(cert_bytes: bytes, expected_size: int = None) -> Optional[bytes]:
     """
-    Extract public key from a certificate's SubjectPublicKeyInfo.
-    
-    CRITICAL INSIGHT: asn1crypto may re-encode BitString when parsing, losing the original bits.
-    We need to parse the RAW certificate bytes directly to get the original BitString data.
-    
-    Args:
-        cert_bytes: Certificate bytes (RAW, not parsed)
-        expected_size: Expected public key size in bytes
-    
-    Returns:
-        Public key bytes, or None if extraction fails
+    Return the subjectPublicKey BIT STRING from a certificate.
+
+    expected_size is accepted for callers that already know the algorithm
+    (Falcon-512 is 897, ML-DSA-44 is 1312, ML-DSA-65 is 1952). It is not used
+    to slice the certificate. A key that is present but the wrong length is
+    returned as-is so the caller can report the real size.
+
+    The previous implementation searched the raw certificate for tag 0x03 and
+    rejected any candidate whose first 50 bytes contained 20 or more
+    alphanumeric characters. Both steps drop real Falcon-512 keys: the draft
+    OID 1.3.9999.3.6.4 contains a 0x03 byte, and a uniform 897-byte key fails
+    the ASCII test about 1% of the time. When a later 0x03 still lined up on
+    897 bytes, verification was handed the wrong key.
     """
-    if not ASN1_AVAILABLE:
+    if not cert_bytes or not ASN1_AVAILABLE:
         return None
-    
-    # METHOD 0: Parse RAW certificate bytes - find SubjectPublicKeyInfo BitString directly
-    # CRITICAL: Don't search entire cert - find SubjectPublicKeyInfo structure first, then extract BitString from it
-    try:
-        # Parse certificate to find where SubjectPublicKeyInfo is
-        # Handle OID lookup errors when loading certificates with unknown OIDs
-        try:
-            cert = x509.Certificate.load(cert_bytes)
-            pubkey_info = cert['tbs_certificate']['subject_public_key_info']
-        except (KeyError, TypeError) as oid_err:
-            # OID lookup error - certificate has unknown OID (e.g., Falcon-512)
-            # Try to extract public key from raw bytes directly without parsing
-            error_str = str(oid_err)
-            if '1.3.9999.3.6.4' in error_str or '1.3.' in error_str or 'OID' in error_str:
-                # Skip to raw byte parsing method (will be tried in fallback)
-                raise oid_err
-            else:
-                # Not an OID error - re-raise
-                raise
-        
-        # Get the dump of SubjectPublicKeyInfo to find it in raw bytes
-        pubkey_info_dump = pubkey_info.dump()
-        
-        # Find SubjectPublicKeyInfo in raw certificate bytes
-        pubkey_info_pos = cert_bytes.find(pubkey_info_dump[:100])  # Match first 100 bytes
-        if pubkey_info_pos >= 0:
-            # Now find the BitString tag (0x03) within SubjectPublicKeyInfo
-            # SubjectPublicKeyInfo = SEQUENCE { AlgorithmIdentifier, BIT STRING }
-            # Search within SubjectPublicKeyInfo area only
-            search_start = pubkey_info_pos
-            search_end = min(len(cert_bytes), pubkey_info_pos + len(pubkey_info_dump) + 100)
-            
-            for i in range(search_start, search_end):
-                if cert_bytes[i] == 0x03:  # BitString tag
-                    idx = i + 1
-                    if idx >= len(cert_bytes):
-                        continue
-                    
-                    # Parse BitString: [0x03][length][unused_bits][data...]
-                    len_byte = cert_bytes[idx]
-                    idx += 1
-                    
-                    if (len_byte & 0x80) == 0:
-                        bitstring_length = len_byte
-                        data_start = idx + 1  # +1 for unused_bits
-                    else:
-                        len_bytes = len_byte & 0x7F
-                        if 0 < len_bytes <= 4 and idx + len_bytes < len(cert_bytes):
-                            bitstring_length = int.from_bytes(cert_bytes[idx:idx+len_bytes], 'big')
-                            idx += len_bytes
-                            data_start = idx + 1  # +1 for unused_bits
-                        else:
-                            continue
-                    
-                    # Extract the BitString data
-                    if data_start < len(cert_bytes):
-                        unused_bits = cert_bytes[data_start - 1] if data_start > 0 else 0
-                        
-                        # The key is stored as bits via bytes_to_bitstring_tuple
-                        # So we need to extract ALL the bits and convert back to bytes
-                        # For 897-byte key = 7176 bits
-                        required_bits = expected_size * 8
-                        required_bytes_in_bitstring = (required_bits + 7) // 8  # Round up
-                        
-                        if data_start + required_bytes_in_bitstring <= len(cert_bytes):
-                            # Extract the bit data
-                            bit_data = cert_bytes[data_start:data_start + required_bytes_in_bitstring]
-                            
-                            # Convert bits to bytes (handle unused_bits)
-                            if unused_bits == 0:
-                                # No unused bits - data is directly the key bytes
-                                if len(bit_data) >= expected_size:
-                                    key_candidate = bit_data[:expected_size]
-                                    
-                                    # Verify it's not text
-                                    try:
-                                        text_check = key_candidate[:50].decode('ascii', errors='ignore')
-                                        if sum(1 for c in text_check if c.isalnum() and c.isprintable()) < 20:
-                                            # Low text content - likely a key
-                                            return key_candidate
-                                    except:
-                                        return key_candidate
-                            else:
-                                # Has unused bits - need to extract bits properly
-                                # Extract bits, skipping the unused bits at the end
-                                bits = []
-                                for byte in bit_data:
-                                    for bit_pos in range(7, -1, -1):  # MSB first
-                                        bits.append((byte >> bit_pos) & 1)
-                                
-                                # Remove unused bits from the end
-                                if unused_bits > 0:
-                                    bits = bits[:-unused_bits]
-                                
-                                # Convert bits to bytes
-                                if len(bits) >= required_bits:
-                                    byte_list = []
-                                    for i in range(0, required_bits, 8):
-                                        byte_bits = bits[i:i+8]
-                                        if len(byte_bits) == 8:
-                                            byte_val = sum(b << (7 - j) for j, b in enumerate(byte_bits))
-                                            byte_list.append(byte_val)
-                                    
-                                    if len(byte_list) == expected_size:
-                                        key_candidate = bytes(byte_list)
-                                        
-                                        # Verify it's not text
-                                        try:
-                                            text_check = key_candidate[:50].decode('ascii', errors='ignore')
-                                            if sum(1 for c in text_check if c.isalnum() and c.isprintable()) < 20:
-                                                return key_candidate
-                                        except:
-                                            return key_candidate
-    except Exception as raw_err:
-        pass
-    
-    # Fallback to asn1crypto parsing (original methods)
+
+    register_pq_oids()
     try:
         cert = x509.Certificate.load(cert_bytes)
-        pubkey_info = cert['tbs_certificate']['subject_public_key_info']
-        pubkey_bitstring = pubkey_info['public_key']
-        
-        # Method 0: Iterate BitString bits and convert to bytes (MOST RELIABLE)
-        # The key was stored using bytes_to_bitstring_tuple(), so we need to iterate bits
-        try:
-            required_bits = expected_size * 8
-            bits = []
-            bit_count = 0
-            
-            # Try to iterate bits
-            try:
-                for bit in pubkey_bitstring:
-                    bits.append(int(bit))
-                    bit_count += 1
-                    if bit_count >= required_bits:
-                        break
-            except (TypeError, AttributeError, StopIteration):
-                # If iteration fails, try accessing internal bit representation
-                if hasattr(pubkey_bitstring, '_bits') or hasattr(pubkey_bitstring, 'bits'):
-                    bits_attr = getattr(pubkey_bitstring, '_bits', None) or getattr(pubkey_bitstring, 'bits', None)
-                    if isinstance(bits_attr, (list, tuple)):
-                        bits = [int(b) for b in bits_attr[:required_bits]]
-            
-            # Convert bits to bytes (8 bits per byte, MSB first)
-            if len(bits) >= required_bits:
-                byte_list = []
-                for i in range(0, required_bits, 8):
-                    byte_bits = bits[i:i+8]
-                    if len(byte_bits) == 8:
-                        byte_val = sum(int(b) << (7 - j) for j, b in enumerate(byte_bits))
-                        byte_list.append(byte_val)
-                
-                if len(byte_list) == expected_size:
-                    return bytes(byte_list)
-        except Exception as bit_err:
-            pass  # Bit iteration failed, try other methods
-        
-        # Method 1: Try to get raw bytes from _bytes attribute
-        if hasattr(pubkey_bitstring, '_bytes'):
-            raw_bytes = pubkey_bitstring._bytes
-            if isinstance(raw_bytes, bytes) and len(raw_bytes) >= expected_size:
-                # The key might be at the end of _bytes
-                if len(raw_bytes) == expected_size:
-                    return raw_bytes
-                elif len(raw_bytes) > expected_size:
-                    # Try from end (most likely for large keys)
-                    candidate = raw_bytes[-expected_size:]
-                    if len(candidate) == expected_size:
-                        return candidate
-        
-        # Method 2: Parse BitString.contents - might contain ASN.1 structure
-        if hasattr(pubkey_bitstring, 'contents'):
-            contents = pubkey_bitstring.contents
-            if isinstance(contents, (bytes, bytearray)):
-                contents_bytes = bytes(contents)
-                
-                # Skip unused bits byte if present
-                data_start = 1 if len(contents_bytes) > 0 and contents_bytes[0] == 0x00 else 0
-                asn1_data = contents_bytes[data_start:]
-                
-                # Check if it's an ASN.1 SEQUENCE containing INTEGER
-                if len(asn1_data) >= 3 and asn1_data[0] == 0x30:  # SEQUENCE
-                    # Parse SEQUENCE
-                    seq_idx = 1
-                    seq_len_byte = asn1_data[seq_idx]
-                    seq_idx += 1
-                    
-                    if (seq_len_byte & 0x80) == 0:
-                        seq_length = seq_len_byte
-                    else:
-                        seq_len_bytes = seq_len_byte & 0x7F
-                        if 0 < seq_len_bytes <= 4 and seq_idx + seq_len_bytes <= len(asn1_data):
-                            seq_length_bytes = asn1_data[seq_idx:seq_idx+seq_len_bytes]
-                            seq_length = int.from_bytes(seq_length_bytes, 'big')
-                            seq_idx += seq_len_bytes
-                        else:
-                            seq_length = 0
-                    
-                    # Look for INTEGER inside SEQUENCE
-                    if seq_idx < len(asn1_data) and asn1_data[seq_idx] == 0x02:  # INTEGER
-                        int_idx = seq_idx + 1
-                        int_len_byte = asn1_data[int_idx]
-                        int_idx += 1
-                        
-                        if (int_len_byte & 0x80) == 0:
-                            int_length = int_len_byte
-                        else:
-                            int_len_bytes = int_len_byte & 0x7F
-                            if 0 < int_len_bytes <= 4 and int_idx + int_len_bytes <= len(asn1_data):
-                                int_length_bytes = asn1_data[int_idx:int_idx+int_len_bytes]
-                                int_length = int.from_bytes(int_length_bytes, 'big')
-                                int_idx += int_len_bytes
-                            else:
-                                int_length = 0
-                        
-                        # Extract INTEGER data
-                        if int_idx + int_length <= len(asn1_data):
-                            int_data = asn1_data[int_idx:int_idx+int_length]
-                            
-                            # Remove leading zero padding
-                            while len(int_data) > expected_size and int_data[0] == 0x00:
-                                int_data = int_data[1:]
-                            
-                            if len(int_data) == expected_size:
-                                return int_data
-                            elif len(int_data) > expected_size:
-                                return int_data[-expected_size:]
-                
-                # Method 3: If contents is large enough, try direct extraction
-                if len(contents_bytes) >= expected_size + 1:
-                    # Skip unused bits byte and extract
-                    candidate = contents_bytes[-(expected_size+1):-1] if contents_bytes[-1] == 0x00 else contents_bytes[-expected_size:]
-                    if len(candidate) == expected_size:
-                        return candidate
-        
-        # Method 4: Search certificate dump for high-entropy sequence
-        cert_dump = cert.dump()
-        best_candidate = None
-        best_score = 0
-        
-        # Search in TBS area (where SubjectPublicKeyInfo should be)
-        tbs_dump = cert['tbs_certificate'].dump()
-        pubkey_info_dump = pubkey_info.dump()
-        pubkey_info_start = tbs_dump.find(pubkey_info_dump[:50])
-        
-        if pubkey_info_start >= 0:
-            # Search around SubjectPublicKeyInfo
-            search_start = max(0, pubkey_info_start - 500)
-            search_end = min(len(cert_dump), pubkey_info_start + len(pubkey_info_dump) + 2000)
-            
-            for search_idx in range(search_end - expected_size, search_start, -1):
-                if search_idx + expected_size > len(cert_dump):
-                    continue
-                candidate = cert_dump[search_idx:search_idx+expected_size]
-                if len(candidate) == expected_size:
-                    zero_count = candidate.count(0)
-                    unique_bytes = len(set(candidate))
-                    if zero_count < expected_size * 0.3 and unique_bytes > expected_size * 0.15:
-                        score = unique_bytes - (zero_count * 0.5)
-                        if score > best_score:
-                            best_score = score
-                            best_candidate = candidate
-        
-        if best_candidate and best_score > expected_size * 0.15:
-            return bytes(best_candidate)
-        
-        # Method 5: Search raw certificate bytes in SubjectPublicKeyInfo area ONLY
-        # Find the OID and BitString in raw bytes, then extract key from BitString
-        try:
-            # Find the algorithm OID in raw bytes
-            # For Falcon-512, we'd need to find the OID, but let's search for BitString tag (0x03) near SubjectPublicKeyInfo
-            # Actually, let's search the TBS certificate area for the BitString containing the key
-            tbs_dump = cert['tbs_certificate'].dump()
-            pubkey_info_dump = pubkey_info.dump()
-            
-            # Find SubjectPublicKeyInfo in raw certificate bytes
-            pubkey_info_start = cert_bytes.find(pubkey_info_dump[:100])
-            if pubkey_info_start >= 0:
-                # Search in a limited area around SubjectPublicKeyInfo (not entire cert)
-                search_start = max(0, pubkey_info_start - 200)
-                search_end = min(len(cert_bytes), pubkey_info_start + len(pubkey_info_dump) + 500)
-                
-                best_candidate = None
-                best_score = 0
-                
-                for search_idx in range(search_end - expected_size, search_start, -1):
-                    if search_idx + expected_size > len(cert_bytes):
-                        continue
-                    candidate = cert_bytes[search_idx:search_idx+expected_size]
-                    if len(candidate) == expected_size:
-                        # Skip if it looks like a filename (contains printable ASCII strings)
-                        try:
-                            text_part = candidate[:50].decode('ascii', errors='ignore')
-                            printable_count = sum(1 for c in text_part if c.isprintable() and c.isalnum())
-                            if printable_count > 20:  # Too many alphanumeric = likely text
-                                continue
-                        except:
-                            pass
-                        
-                        zero_count = candidate.count(0)
-                        unique_bytes = len(set(candidate))
-                        if zero_count < expected_size * 0.3 and unique_bytes > expected_size * 0.15:
-                            score = unique_bytes - (zero_count * 0.5)
-                            if score > best_score:
-                                best_score = score
-                                best_candidate = candidate
-                
-                if best_candidate and best_score > expected_size * 0.15:
-                    return bytes(best_candidate)
-        except:
-            pass
-        
-        return None
+        public_key = cert["tbs_certificate"]["subject_public_key_info"]["public_key"]
+        raw = bytes(public_key)
+        if raw:
+            return raw
     except Exception:
-        return None
+        pass
+
+    return _extract_spki_bitstring(cert_bytes)
 
 
 def get_verification_metrics() -> VerificationMetrics:

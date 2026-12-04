@@ -268,7 +268,12 @@ with open(md_path, 'w', encoding='utf-8') as f:
     f.write("- **EE Certificates:** End-Entity certificates embedded in CMS objects\n")
     f.write("- **Issuer Certificates:** Certificates that sign EE certificates\n")
     f.write("- All measurements performed on real-world RPKI repository data\n")
-    f.write("- Signature verification performed on a sample of objects for performance analysis\n\n")
+    f.write("- **Object count:** each algorithm directory in the December 2025 run holds 118,068 objects. ")
+    f.write("`total_objects` in the JSON is that count times the number of algorithm directories, not a larger corpus.\n")
+    f.write("- **450,000** is only the upper cap in the reproduction scripts. This run did not contain 450,000 objects.\n")
+    f.write("- **Time overhead** compares post-quantum verification time with ECDSA file-read time. ")
+    f.write("OQS does not verify ECDSA, so the time column is not an ECDSA signature benchmark. The size column is.\n")
+    f.write("- Signature verification in `validate.py` is a sample. A 270-byte recorded public key is not an ML-DSA or Falcon key.\n\n")
     
     # Scientific Contribution
     f.write("## Scientific Contribution\n\n")
@@ -449,7 +454,7 @@ print("SCIENTIFIC CONTRIBUTION")
 print("="*80)
 print("\nThis dataset represents the first real-world measurements of")
 print("NIST post-quantum signature algorithms (ML-DSA, Falcon) applied")
-print("to the global RPKI repository at scale (450,000+ objects).")
+print("to the December 2025 RIPE/APNIC snapshot (118,068 objects per algorithm).")
 print("\nKey findings:")
 if baseline is not None:
     for _, row in df.iterrows():

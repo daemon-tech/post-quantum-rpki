@@ -2,203 +2,189 @@
 
 **Measured what actually happens when we switch Internet routing security to quantum-safe cryptography.**
 
-- 118,068 real objects from todays live RIPE/APNIC repositories
-- Re-signed with **ML-DSA-44 (Dilithium-2)**, **ML-DSA-65 (Dilithium-3)**, and **Falcon-512** (final NIST standards)
-- Real size overhead measured -> no estimates, no toy CAs
+- 118,068 real objects from today's live RIPE and APNIC repositories
+- Re-signed with **ML-DSA-44 (Dilithium-2)**, **ML-DSA-65 (Dilithium-3)**, and **Falcon-512**
+- Size overhead measured on the files that were written. No toy CAs.
 
-## Assessment: Falcon-512 Validation:
+## Which number is the dataset?
 
-**Falcon-512 Data -->**
+| Number | What it actually is |
+|--------|---------------------|
+| **118,068** | Unique objects in the December 2025 run. Same count in every algorithm directory: 29,952 certificates, 45,436 ROAs, 21,340 CRLs, 21,340 manifests. Cite this one. |
+| 472,272 | 118,068 × 4 algorithm directories. `results/results.json` sums them. Not 472,272 distinct objects. |
+| 115,654 | Files the Falcon CMS walk opened. The walker only matched lowercase extensions, so it skipped 2,414 objects (`118,068 − 115,654`). Breakdown of what it did open: 28,330 certificates, 44,657 ROAs, 21,340 CRLs, 21,327 manifests. |
+| 450,000 | Upper cap in `reproduce.sh` (`min(450000, files available)`). This run never had 450,000 objects. |
 
-Assessment Falcon512 1 IMG: 
+## Key result
 
-![RESULTS](/results/falcon-512-result-1.png)
+**Falcon-512 = +38.4% repository size** (0.24 GB vs 0.18 GB ECDSA). Small enough that the repository survives it.
 
+**ML-DSA-44 = +210.7%** (0.55 GB). Too big for today's RPKI caches.
 
-Assessment Falcon512 2 IMG: 
+**ML-DSA-65 = +297.2%** (0.70 GB).
 
-![RESULTS](/results/falcon-512-result-2.png)  
+Falcon-512 is the one that fits on size. It still does not fit the standards: RPKI has no Falcon signature algorithm yet, and `rpki-client` will not validate these objects.
 
-**What's good:**
+![Repository size by algorithm](img/summary.png)
 
-- 98.5-98.7% success on ROA and MANIFEST (the main CMS objects)
-- Signature sizes are within the expected range (647–666 bytes)
-- Public keys are correct (897 bytes)
-- The failures are a small fraction (945 out of 115,654 = 0.8%)
+Daily delta, from the measured 0.18 GB ECDSA repository and an assumed 2% daily update (3.62 MB/day). That 2% is an assumption, not something this run measured.
 
+![Daily delta](img/daily_delta.png)
 
-**What needs attention:**
+![Key findings](img/key_findings.png)
 
-- 854 public key extraction failures - investigate whether these are:
-- OID lookup issues (expected for draft OIDs)
-- Files that weren't properly re-signed
-- Edge cases in extraction logic
-- 91 CMS verification failures - actual signature verification failures; investigate these files
-- Negative verification times - fix the timing measurement
+Full tables: [results/RESULTS.md](results/RESULTS.md)
 
+## Falcon-512 CMS check
 
-## Repository Structure
+These figures are the full Falcon walk in the screenshots, not the 1,000-object sample in `results.json`.
+
+`validate-falcon.py` verifies the CMS signature on ROAs and manifests. It counts certificates and CRLs, then does not verify them. A 0% line on those two types in the screenshot is that skip, not 49,670 broken signatures.
+
+| | ROA | Manifest |
+|---|-----|----------|
+| Opened | 44,657 | 21,327 |
+| CMS signature valid | 43,979 (98.5%) | 21,060 (98.7%) |
+
+Together: 65,984 CMS objects, 65,039 valid. Signature lengths on the objects that parsed were 647–666 bytes. Falcon-512 signatures are variable length; 690 bytes is the maximum, not the size you should expect to see. Public keys that survived extraction were 897 bytes.
+
+![Falcon-512 results, part 1](results/falcon-512-result-1.png)
+
+![Falcon-512 results, part 2](results/falcon-512-result-2.png)
+
+The other 945 CMS objects were not "0.8% of 115,654". That denominator includes certificates and CRLs that were never verified. Against the 65,984 CMS objects the two failure counters are:
+
+- **854 public-key extraction failures.** The extractor hunted for the byte `0x03` and then dropped any candidate whose first 50 bytes looked like text. The draft Falcon OID `1.3.9999.3.6.4` contains a `0x03` itself, and asn1crypto raises `KeyError` on that OID, so the real SubjectPublicKeyInfo parse never ran. On uniform 897-byte keys the old extractor dropped 4 of 400 in `tests/test_fixes.py`. 854 / 65,984 is 1.3% on the real certificates, which are not uniform.
+- **91 CMS verification failures.** Same function, the other branch. The real key failed the ASCII gate, a later `0x03` still lined up on 897 bytes, and Falcon was asked to verify with the wrong key. A synthetic certificate does this: the old extractor returns 897 bytes that are not the embedded key.
+
+Both are fixed in `extract_public_key_from_certificate`. Draft OIDs are registered with asn1crypto, and the BIT STRING is read from SubjectPublicKeyInfo. There is no ASCII filter. The 98.5% and 98.7% numbers above are the run from before that fix. The live 118,068 objects were not re-signed for this cleanup. `tests/test_fixes.py` is the check that the old failures do not come back.
+
+The 1,000-object sample in `results/results.json` is a different, failed pass: 0 of 1,000 verified, and every recorded public key is 270 bytes. 270 bytes is not an ML-DSA key (1312 or 1952) and it is not a Falcon-512 key (897). Do not cite that sample as a verification rate. The file counts and the sizes in the same file are the directory scan, and those are good.
+
+## What needs attention
+
+Fixed in this tree:
+
+- Verification timing used `time.time()`. The Falcon walk recorded a minimum of **−4.575881 seconds**, and the manifest average came out at **−0.010 ms**, because the wall clock stepped backwards during a 41-minute run. Elapsed time now uses `time.perf_counter()`.
+- Public-key extraction, as above. The 854 and the 91 are that bug, not 945 objects that were never re-signed.
+- `validate-falcon.py` follows `.CER` / `.ROA` / `.MFT` / `.CRL` as well as the lowercase names, so the next walk covers all 118,068 files.
+- The re-sign scripts added `len(public_key)` on top of the file. The key is already inside the certificate, so that counter was high. The published size overheads were measured by `validate.py` from files on disk, and those do not move. The next re-sign will not inflate its own `.metadata` size.
+
+Still true:
+
+- EE certificates are self-signed. See below. Size and "did we verify the bytes we wrote" are fine. A chain that `rpki-client` will accept is not.
+- ECDSA time in the table is file-read time. OQS does not verify ECDSA, so the +1500% time figures compare PQ verify time with a file-read baseline. The size percentages are the solid result.
+- This cleanup did not re-download RIPE and APNIC or re-sign the 118,068 objects.
+
+## Repository structure
+
+The GitHub repository is `post-quantum-rpki`. An older copy of this page called the tree `pq-rpki-2025`.
 
 ```
-pq-rpki-2025/
-├── .dockerignore                      # Docker build exclusions
-├── .gitattributes                     # Git attributes configuration
-├── .gitignore                         # Git ignore rules
-├── CITATION.cff                       # Citation metadata (CFF format)
-├── LICENSE                            # MIT License
-├── README.md                          # Main project documentation
-├── RESULTS.md                         # Scientific results report
-├── Dockerfile                         # Docker container definition
-├── docker-compose.yml                 # Docker Compose configuration
-├── requirements.txt                   # Python package dependencies
-├── asn1_rpki.py                       # ASN.1 parser for signature replacement
-├── pq-resign.py                       # Main script: re-sign RPKI objects with PQ signatures
-├── validate.py                        # Main script: validate and measure PQ signatures
-├── results.py                         # Main script: generate analysis and visualizations
-├── results-analysis.ipynb             # Jupyter notebook for interactive analysis
-├── reproduce.sh                       # Complete reproduction workflow (Linux/Mac)
-├── reproduce.bat                      # Complete reproduction workflow (Windows)
-├── run-all.sh                         # Alternative experiment runner (Linux/Mac)
-├── run-all.bat                        # Alternative experiment runner (Windows)
-└── fast-subset.sh                     # Fast subset creation utility
+post-quantum-rpki/
+├── Dockerfile                         # Container with liboqs and rpki-client
+├── docker-compose.yml
+├── requirements.txt
+├── CITATION.cff
+├── LICENSE
+├── README.md
+├── asn1_rpki.py                       # Parse, re-sign, and verify RPKI objects
+├── pq-resign.py                       # Re-sign with ML-DSA-44/65 and Falcon-512
+├── pq-resign-dilithium.py             # Dilithium-only entry point
+├── pq-resign-falcon.py                # Falcon-512-only entry point
+├── validate.py                        # Size, timing, and a verification sample
+├── validate-falcon.py                 # Full Falcon-512 CMS walk
+├── results.py                         # Writes results/RESULTS.md from results.json
+├── scanner.py                         # Repository scan helper
+├── check_roa.py                       # One-ROA inspection helper
+├── results-analysis.ipynb
+├── reproduce.sh                       # Docker reproduction (Linux/macOS)
+├── reproduce.bat                      # Docker reproduction (Windows)
+├── run-all.sh                         # Same steps without the Docker wrapper
+├── run-all.bat
+├── img/                               # summary.png, daily_delta.png, key_findings.png
+└── results/
+    ├── RESULTS.md
+    ├── results.json
+    ├── results.csv
+    ├── results_table.tex
+    ├── comprehensive_metrics.csv
+    ├── falcon-512-result-1.png
+    └── falcon-512-result-2.png
 ```
-
-### Key Result
-**Falcon-512 = only +38.4% repository size**  
-The Internet **survives** quantum computers.
-
-ML-DSA-44 (Dilithium-2) = +210.7% - too big for current infrastructure.
-
-![sum](/img/summary.png)
-
-Daily Delta Analysis (Bandwidth Overhead)
-
-![daily delta analysis](/img/daily_delta.png)
-
-Key Findings
-
-![Key Findings](/img/key_findings.png)
-
-**Falcon-512 is viable so far. But doesnt fit standards!**
-
-Full results: [RESULTS.md](/results/RESULTS.md)  
 
 ## Reproducibility
 
-This experiment is fully reproducible using Docker. All dependencies, data processing, and analysis are containerized.
+Docker is the supported path. The image builds liboqs, installs `liboqs-python==0.14.1`, and includes `rpki-client`.
 
-### Quick Start
+**Prerequisites:** Docker, and about 15 GB free if you sync the live repositories.
 
-**Prerequisites:**
-- Docker and Docker Compose installed
-- ~ 15 GB free disk space (for RPKI data)
-
-**Run the complete experiment:**
 ```bash
 chmod +x reproduce.sh
 ./reproduce.sh
 ```
 
-This will:
-1. Build the Docker image with all dependencies
-2. Fetch RPKI data from RIPE/APNIC repositories
-3. Create a statistically representative subset (450,000 objects)
-4. Re-sign with post-quantum algorithms (ML-DSA-44, Falcon-512)
-5. Validate and generate scientific results
+What that does:
 
-**Results will be in:**
-- `RESULTS.md` - Comprehensive scientific report
-- `results.csv` - Raw measurement data
-- `results.json` - Detailed JSON with metadata
-- `*.png` - Publication-quality visualizations
-- `results.tex` - LaTeX table for papers
+1. Build the image.
+2. `rsync` RIPE and APNIC into `data/original/` (skipped when that directory is already full).
+3. Copy a subset of up to 450,000 objects into `data/subset/`. If the sync is smaller, it copies every object. The December 2025 run was 118,068.
+4. Re-sign with `pq-resign.py`.
+5. `validate.py`, then `results.py`.
 
-### Manual Docker Usage
+Outputs:
+
+- `results/RESULTS.md`, `results/results.csv`, `results/results.json`
+- `results/results_table.tex` when `results.py` is run outside Docker. Inside Docker the LaTeX table is written to `/work/results.tex`, and the plots to `/work/*.png`.
+
+Individual steps:
 
 ```bash
-# Build the image
 docker compose build
-
-# Run interactive shell
-docker compose run --rm pq-rpki bash
-
-# Or run individual steps
 docker compose run --rm pq-rpki python3 /work/pq-resign.py
 docker compose run --rm pq-rpki python3 /work/validate.py
-
-# For interactive analysis (recommended):
-docker compose run --rm -p 8888:8888 pq-rpki jupyter notebook --ip=0.0.0.0 --port=8888 --no-browser --allow-root
-# Then open http://localhost:8888 in your browser and open results-analysis.ipynb
-
-# Or for automated analysis (legacy):
+docker compose run --rm pq-rpki python3 /work/validate-falcon.py
 docker compose run --rm pq-rpki python3 /work/results.py
 ```
 
-### Data Directory Structure
+`data/` is not in git. Layout the scripts expect:
 
 ```
 data/
-├── original/     # Full RPKI repository (downloaded from RIPE/APNIC)
-├── subset/       # 450,000 object subset for testing
-└── signed/       # Re-signed objects (by algorithm)
-    ├── ecdsa-baseline/
-    ├── dilithium2/
-    └── falcon512/
+├── original/     # rsync of the RIRs
+├── subset/       # objects chosen for this run
+└── signed/       # one directory per algorithm
 ```
 
-### Dependencies
+The regression check does not need the repository or liboqs:
 
-All dependencies are included in the Dockerfile:
-- Python 3.12
-- liboqs-python 0.14.1 (NIST post-quantum algorithms)
-- matplotlib, pandas (analysis and visualization)
-- rpki-client (validation)
-- All system libraries
+```bash
+python3 tests/test_fixes.py
+```
 
-## Known Limitations
+It needs `asn1crypto` (`pip install -r requirements.txt` pulls it in; you can install just that package).
 
-### EE Certificate Signing Approach
+## Known limitations
 
-**Current Implementation:**
-- EE (End Entity) certificates in CMS objects (ROAs/manifests) are **self-signed** with their own private key
-- This is acceptable for measurement purposes and provides accurate size/performance metrics
-- Both CMS signatures and EE certificate signatures are properly replaced and verify correctly
+### EE certificates are self-signed
 
-**Theoretical Correctness:**
-- In proper RPKI, EE certificates should be signed by the **issuer's (CA's) private key**, not the EE's own key
-- This maintains the certificate chain: CA signs EE cert, EE cert signs CMS content
-- Our code infrastructure is **99% ready** for issuer-signed certificates:
-  - DONE: Detects issuer certificates in CMS structures
-  - DONE: Generates issuer keypairs when issuer certs are found
-  - DONE: Extracts EE certificate TBS for signing
-  - DONE: Replaces and verifies both signatures
-  - BLOCKED: **Cannot sign with issuer's private key** (blocked by OQS API limitation)
+EE certificates inside ROAs and manifests are signed with the EE private key. In real RPKI the issuing CA signs that certificate. Both the CMS signature and the EE signature are replaced, and the CMS signature verifies with the key embedded in the EE certificate.
 
-**Why We Can't Do It Yet:**
-- The `liboqs-python` library doesn't expose `import_secret_key()` or equivalent functionality
-- OQS `Signature` objects use an internal private key that cannot be extracted or imported
-- To sign with issuer's key, we would need:
-  ```python
-  issuer_signer = Signature("Falcon-512")
-  issuer_signer.import_secret_key(issuer_private_key)  # ← This method doesn't exist
-  ee_cert_signature = issuer_signer.sign(ee_cert_tbs)
-  ```
-- This is a limitation of the OQS Python bindings, not our code
+The code looks for an issuer certificate and generates an issuer keypair. It cannot sign with that key. `liboqs-python` 0.14.1 does not expose `import_secret_key()`, and an OQS `Signature` object will not take a raw private key. The missing call is:
 
-**Impact:**
-- **For measurement purposes:** No impact - self-signed EE certs provide accurate size/performance metrics
-- **For production deployment:** Would need issuer-signed certificates for full RPKI chain validation
-- **Future upgrade:** Once OQS adds `import_secret_key()`, the code can be upgraded with minimal changes (see TODO comments in `pq-resign.py`)
+```python
+issuer_signer = Signature("Falcon-512")
+issuer_signer.import_secret_key(issuer_private_key)  # not in liboqs-python 0.14.1
+ee_cert_signature = issuer_signer.sign(ee_cert_tbs)
+```
 
-**What This Means:**
-- Our measurements are **scientifically valid** for size/performance analysis
-- The code is **structurally ready** for issuer-signed certificates
-- We **cannot work around** this limitation without modifying the OQS library itself
-- This is a **known limitation** that will be resolved when OQS adds the necessary API
+For the size measurement this does not matter: the EE signature is still a Falcon or ML-DSA signature of the same length. It does matter if you want `rpki-client` to build a chain. The TODO in `pq-resign.py` is the upgrade path, and it depends on the library, not on a clever workaround.
+
+### Time column vs size column
+
+`validate.py` times ECDSA by reading the files. It times ML-DSA and Falcon by verifying a sample and scaling up. The size overhead is the number to quote. The time overhead is a rough upper bound on verify cost, not a matched benchmark against OpenSSL ECDSA.
 
 ### Citation
-
-If you use this dataset or code, please cite:
 
 ```bibtex
 @software{pq_rpki_2025,
@@ -211,8 +197,8 @@ If you use this dataset or code, please cite:
 }
 ```
 
-See [CITATION.cff](CITATION.cff) for details.
+See [CITATION.cff](CITATION.cff).
 
 ### License
 
-MIT License - See [LICENSE](LICENSE) file.
+MIT. See [LICENSE](LICENSE).

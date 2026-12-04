@@ -4,7 +4,7 @@
 
 **Experiment Date:** 2025-12-07T20:55:14.314340
 
-**Total Objects Validated:** 472,272
+**Total Objects Validated:** 472,272 (118,068 unique objects × 4 algorithm directories, not 472,272 distinct objects)
 
 **ASN.1 Extraction Available:** True
 
@@ -16,20 +16,28 @@
 
 This report presents comprehensive validation results for post-quantum signature algorithms applied to the RPKI (Resource Public Key Infrastructure) repository. Measurements include repository size, validation time, signature verification performance, and detailed per-object-type metrics.
 
-## Assessment: Falcon-512 Validation:
-What's good:
-98.5-98.7% success on ROA and MANIFEST (the main CMS objects)
-Signature sizes are within the expected range (647–666 bytes)
-Public keys are correct (897 bytes)
-The failures are a small fraction (945 out of 115,654 = 0.8%)
+## How to read the Falcon-512 numbers
 
-What needs attention:
-854 public key extraction failures - investigate whether these are:
-OID lookup issues (expected for draft OIDs)
-Files that weren't properly re-signed
-Edge cases in extraction logic
-91 CMS verification failures - actual signature verification failures; investigate these files
-Negative verification times - fix the timing measurement
+The directory scan below is **118,068 objects per algorithm**. The Falcon CMS walk that produced `falcon-512-result-1.png` and `falcon-512-result-2.png` opened **115,654** of those files, because `validate-falcon.py` only matched lowercase extensions. The 2,414 files it skipped are the difference (118,068 − 115,654). 450,000 was a cap in the reproduction scripts, not this dataset.
+
+That walk checked CMS signatures on ROAs and manifests only. Certificates (28,330 opened) and CRLs (21,340) are reported as 0% verified because the script does not verify them.
+
+| | ROA | Manifest |
+|---|-----|----------|
+| Opened | 44,657 | 21,327 |
+| CMS valid | 43,979 (98.5%) | 21,060 (98.7%) |
+
+65,984 CMS objects, 65,039 valid. Signature lengths on the objects that parsed were 647–666 bytes (Falcon-512 is variable length; 690 is the maximum, not the average). Extracted public keys that passed the length check were 897 bytes.
+
+The other 945 CMS objects were not a 0.8% failure against all 115,654 files. 115,654 includes objects that were never verified. Against the 65,984 CMS objects:
+
+- **854** public-key extraction failures. The extractor searched for the byte `0x03` and rejected keys that looked alphanumeric. asn1crypto also raises `KeyError` on the draft Falcon OID `1.3.9999.3.6.4`, so the structured parse never ran. Both are fixed in `extract_public_key_from_certificate`.
+- **91** CMS verification failures. Same extractor, the other branch: a later `0x03` still produced 897 bytes, and verification was given the wrong key. Reproduced with a synthetic certificate in `tests/test_fixes.py`.
+- **Negative verification times** (minimum −4.575881 s, manifest average −0.010 ms) came from `time.time()` stepping backwards. Elapsed time now uses `time.perf_counter()`.
+
+Those 98.5% / 98.7% figures are the run from before the extractor fix. The live repository was not re-signed for this cleanup.
+
+The 1,000-object signature sample later in this file (0 verified, public keys recorded as 270 bytes) is a separate failed sample. 270 bytes is not an ML-DSA or Falcon public key. The file counts and sizes in the summary table are the directory scan, and those are the numbers to cite.
 
 ## Summary Table
 
@@ -490,7 +498,7 @@ Negative verification times - fix the timing measurement
 
 - **NIST Security Level:** Post-quantum security level (1-5) as defined by NIST
 - **Size Overhead:** Percentage change in repository size compared to ECDSA baseline
-- **Time Overhead:** Percentage change in validation time compared to ECDSA baseline
+- **Time Overhead:** Percentage change in validation time compared to the ECDSA column. The ECDSA column is file-read time (OQS does not verify ECDSA), so this is not an ECDSA signature benchmark. Size overhead is measured from files on disk.
 - **EE Certificates:** End-Entity certificates embedded in CMS objects
 - **Issuer Certificates:** Certificates that sign EE certificates
 - All measurements performed on real-world RPKI repository data
