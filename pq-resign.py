@@ -454,14 +454,10 @@ for name, alg_config in available_algos.items():
                 temp_file.write_bytes(signed)
                 temp_file.replace(output_file)
                 
-                # Calculate size including public key overhead for scientific accuracy
-                # Public key is not embedded in ASN.1 structure (skipped for complexity),
-                # so we add its size separately to get accurate total overhead measurement
-                if alg_config is not None and file_public_key is not None:
-                    public_key_size = len(file_public_key)
-                    total_size += len(signed) + public_key_size
-                else:
-                    total_size += len(signed)
+                # The public key is written into SubjectPublicKeyInfo. Adding
+                # len(public_key) again double-counts it. Published repository
+                # sizes come from validate.py's on-disk scan, not this counter.
+                total_size += len(signed)
                 processed_count += 1
                 
             except Exception as e:

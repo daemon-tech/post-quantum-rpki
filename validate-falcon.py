@@ -40,7 +40,9 @@ try:
         extract_public_key_from_certificate,
         get_verification_metrics,
         reset_verification_metrics,
-        print_verification_metrics
+        print_verification_metrics,
+        iter_rpki_files,
+        elapsed_seconds,
     )
     ASN1_EXTRACTION_AVAILABLE = True
 except ImportError:
@@ -79,10 +81,10 @@ def main():
     
     print(f"Scanning directory: {falcon_dir}")
     
-    # Find all RPKI files
-    files = []
-    for ext in ["*.roa", "*.mft", "*.cer", "*.crl"]:
-        files.extend(list(falcon_dir.rglob(ext)))
+    # Case-insensitive. RIPE/APNIC publish .CER/.ROA/.MFT/.CRL as well as
+    # lowercase, and a lowercase glob is what left 2,414 objects out of the
+    # 118,068-object directory (the walk reported 115,654).
+    files = list(iter_rpki_files(falcon_dir))
     
     if not files:
         print(f"WARNING: No RPKI files found in {falcon_dir}")
@@ -282,7 +284,10 @@ def main():
                 
                 # Verify CMS signature only (no EE cert verification)
                 reset_verification_metrics()
-                start_time = time.time()
+                # perf_counter, not time.time(). The published walk recorded
+                # a minimum verification time of -4.575881s because the wall
+                # clock stepped backwards mid-run.
+                start_time = time.perf_counter()
                 
                 cms_valid, ee_cert_valid, error_msg = verify_cms_object_signatures(
                     file_data,
@@ -293,7 +298,7 @@ def main():
                     get_verification_metrics()
                 )
                 
-                verification_time = time.time() - start_time
+                verification_time = elapsed_seconds(start_time)
                 metrics["verification_times"].append(verification_time)
                 type_metrics[obj_type]["verification_times"].append(verification_time)
                 

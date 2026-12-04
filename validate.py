@@ -329,7 +329,7 @@ for repo in sorted(repos.iterdir()):
     
     # Collect repository statistics with live progress
     print("Scanning repository and collecting file statistics...")
-    scan_start = time.time()
+    scan_start = time.perf_counter()
     files = []
     file_types = defaultdict(int)
     file_sizes = []
@@ -363,11 +363,11 @@ for repo in sorted(repos.iterdir()):
             scan_pbar.set_postfix({
                 'Files': len(files),
                 'Size': f"{total_size_bytes/(1024**3):.2f}GB",
-                'Rate': f"{len(files)/(time.time()-scan_start):.0f}/s" if (time.time()-scan_start) > 0 else "0/s"
+                'Rate': f"{len(files)/(time.perf_counter()-scan_start):.0f}/s" if (time.perf_counter()-scan_start) > 0 else "0/s"
             })
     
     scan_pbar.close()
-    scan_elapsed = time.time() - scan_start
+    scan_elapsed = time.perf_counter() - scan_start
     
     file_count = len(files)
     total_size_gb = total_size_bytes / (1024**3)
@@ -391,7 +391,7 @@ for repo in sorted(repos.iterdir()):
     
     # Try rpki-client validation (may fail due to PQ OIDs, but we measure timing)
     rpki_client_results = None
-    rpki_start = time.time()
+    rpki_start = time.perf_counter()
     if shutil.which("rpki-client"):
         try:
             result = subprocess.run(
@@ -400,7 +400,7 @@ for repo in sorted(repos.iterdir()):
                 text=True,
                 timeout=3600
             )
-            rpki_elapsed = time.time() - rpki_start
+            rpki_elapsed = time.perf_counter() - rpki_start
             rpki_client_results = {
                 "return_code": result.returncode,
                 "elapsed_sec": rpki_elapsed,
@@ -413,7 +413,7 @@ for repo in sorted(repos.iterdir()):
             else:
                 print(f"  rpki-client: Completed in {rpki_elapsed:.1f}s")
         except Exception as e:
-            rpki_elapsed = time.time() - rpki_start
+            rpki_elapsed = time.perf_counter() - rpki_start
             rpki_client_results = {
                 "return_code": -1,
                 "elapsed_sec": rpki_elapsed,
@@ -480,7 +480,7 @@ for repo in sorted(repos.iterdir()):
             error_categories = defaultdict(int)
             error_details = []
             
-            verify_start = time.time()
+            verify_start = time.perf_counter()
             
             # Progress bar with live metrics
             verify_pbar = tqdm(
@@ -547,7 +547,7 @@ for repo in sorted(repos.iterdir()):
             
             for f in verify_pbar:
                 try:
-                    file_start = time.time()
+                    file_start = time.perf_counter()
                     signed_data = f.read_bytes()
                     file_size = len(signed_data)
                     all_file_sizes.append(file_size)
@@ -659,7 +659,7 @@ for repo in sorted(repos.iterdir()):
                                     is_valid = False
                                     error_categories['no_public_key_available'] += 1
                             
-                            verification_time = time.time() - file_start
+                            verification_time = time.perf_counter() - file_start
                             verification_times.append(verification_time)
                             all_verification_times.append(verification_time)
                             type_metrics['verify_times'].append(verification_time)
@@ -686,7 +686,7 @@ for repo in sorted(repos.iterdir()):
                         error_categories['asn1_not_available'] += 1
                     
                     # Update progress bar with live metrics
-                    current_time = time.time() - verify_start
+                    current_time = time.perf_counter() - verify_start
                     if current_time > 0:
                         # Get current metrics summary
                         current_metrics = metrics.get_summary()
@@ -709,7 +709,7 @@ for repo in sorted(repos.iterdir()):
                     # Continue processing
             
             verify_pbar.close()
-            verify_elapsed = time.time() - verify_start
+            verify_elapsed = time.perf_counter() - verify_start
             
             # Calculate verification statistics
             if verification_times:
@@ -931,7 +931,7 @@ for repo in sorted(repos.iterdir()):
         # are measured. For actual ECDSA verification, you'd need the cryptography library
         # or rpki-client, but we focus on PQ algorithms for this study.
         print(f"  Measuring file access time (ECDSA baseline - signatures not verified with OQS)...")
-        read_start = time.time()
+        read_start = time.perf_counter()
         sample_size = min(1000, file_count)
         files_to_check = files[:sample_size]
         
@@ -941,7 +941,7 @@ for repo in sorted(repos.iterdir()):
             except:
                 pass
         
-        read_elapsed = time.time() - read_start
+        read_elapsed = time.perf_counter() - read_start
         
         if sample_size > 0 and read_elapsed > 0:
             time_per_file = read_elapsed / sample_size

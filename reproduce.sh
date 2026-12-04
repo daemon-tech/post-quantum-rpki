@@ -29,7 +29,8 @@ echo ""
 echo "Starting experiment..."
 echo "This will:"
 echo "  1. Fetch RPKI data from RIPE/APNIC"
-echo "  2. Create 450,000 object subset"
+echo "  2. Copy a subset of up to 450,000 objects (every object, if fewer exist)"
+echo "     The December 2025 measurement used 118,068 objects, not 450,000."
 echo "  3. Re-sign with post-quantum algorithms"
 echo "  4. Validate and generate results"
 echo ""
@@ -60,11 +61,9 @@ original = Path('/data/original')
 subset = Path('/data/subset')
 subset.mkdir(exist_ok=True)
 
-# Find all RPKI objects
-files = list(original.rglob('*.cer')) + \
-        list(original.rglob('*.roa')) + \
-        list(original.rglob('*.mft')) + \
-        list(original.rglob('*.crl'))
+# Find all RPKI objects. Extensions in the live repositories are mixed case.
+suffixes = {'.cer', '.roa', '.mft', '.crl'}
+files = [p for p in original.rglob('*') if p.is_file() and p.suffix.lower() in suffixes]
 
 if len(files) == 0:
     print('ERROR: No RPKI files found in /data/original')
@@ -106,19 +105,18 @@ PYTHON
     echo ''
     echo '=========================================='
     echo '  SUCCESS! Results generated:'
-    echo '  • RESULTS.md'
-    echo '  • results.csv'
-    echo '  • results.json'
-    echo '  • *.png (visualizations)'
-    echo '  • results.tex (LaTeX table)'
+    echo '  • results/RESULTS.md'
+    echo '  • results/results.csv'
+    echo '  • results/results.json'
+    echo '  • results/results_table.tex'
     echo '=========================================='
 "
 
 echo ""
 echo "Experiment complete! Check the following files:"
-echo "  • RESULTS.md - Comprehensive report"
-echo "  • results.csv - Raw data"
-echo "  • *.png - Visualizations"
-echo "  • results.tex - LaTeX table for papers"
+echo "  • results/RESULTS.md - Report written by results.py"
+echo "  • results/results.csv - Raw data"
+echo "  • results/results.json - Full metrics"
+echo "  • Plots: results.py writes PNGs under /work when run in Docker"
 echo ""
 
